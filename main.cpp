@@ -30,85 +30,48 @@
 
 using namespace ProMapAnalyzer;
 
-int main(int argc, char *argv[]) {
-    auto sp_io = std::chrono::system_clock::now();
-    std::vector<std::string> args(argv, argv + argc);
-
-    // std::string graph_path     = "../data/graphs/eur.graph";
-    // std::string partition_path = "../data/partitions/eur.txt";
-    // std::string graph_path     = "../data/graphs/cop20k_A.mtx.graph";
-    // std::string partition_path = "../data/partitions/a.txt";
-    std::string graph_path = "../build/del24.graph";
-    std::string partition_path = "../build/SharedMap_10_del24.txt";
-    std::string hierarchy_str = "4:8:6";
-    std::string distance_str = "1:10:100";
-    f64 epsilon = 0.03;
-    std::string out_path = "out.JSON";
-    int threads = 1;
-
-    if (argc == 7 || argc == 8) {
-        graph_path = args[1];
-        partition_path = args[2];
-        hierarchy_str = args[3];
-        distance_str = args[4];
-        epsilon = std::stod(args[5]);
-        out_path = args[6];
-        if (argc == 8) {
-            threads = std::stoi(args[7]);
+namespace {
+    // Analyzes one partition of an already loaded graph and writes the JSON file.
+    // Returns false (and writes nothing) if the inputs are invalid.
+    // io_seconds is reported as "io_in"; graph_io_seconds (>= 0) is additionally
+    // reported as "graph_io_in" (used in batch mode, where the graph read is shared).
+    bool analyze_partition(const Graph &g,
+                           const std::string &partition_path,
+                           const std::string &hierarchy_str,
+                           const std::string &distance_str,
+                           const f64 epsilon,
+                           const std::string &out_path,
+                           const f64 io_base_seconds,
+                           const f64 graph_io_seconds) {
+        auto sp_io = std::chrono::system_clock::now();
+        if (!file_exists(partition_path)) {
+            std::cerr << "Partition file " << partition_path << " does not exist!" << std::endl;
+            return false;
         }
-    } else {
-        std::cerr
-                << "Error: invalid number of arguments (" << argc - 1 << " given).\n\n"
-                << "Usage:\n"
-                << "  " << args[0]
-                << " <graph> <partition> <hierarchy> <distances> <epsilon> <output> [threads]\n\n"
-                << "Arguments:\n"
-                << "  <graph>       Path to input graph file (METIS format)\n"
-                << "  <partition>   Path to partition file\n"
-                << "  <hierarchy>   Colon-separated hierarchy levels (e.g. 4:8:6)\n"
-                << "  <distances>   Colon-separated distance thresholds (e.g. 1:10:100)\n"
-                << "  <epsilon>     Approximation parameter (e.g. 0.03)\n"
-                << "  <output>      Output JSON file\n"
-                << "  [threads]     Number of threads (default: 1)\n\n"
-                << "Example:\n"
-                << "  " << args[0]
-                << " graph.graph part.txt 4:8:6 1:10:100 0.03 out.json 4\n";
+        std::vector<u64> partition = read_partition(partition_path, g.n);
+        std::vector<u64> hierarchy = convert<u64>(split(hierarchy_str, ':'));
+        std::vector<u64> distance = convert<u64>(split(distance_str, ':'));
+        u64 k = prod<u64>(hierarchy);
+        auto ep_io = std::chrono::system_clock::now();
 
-        std::exit(EXIT_FAILURE);
-    }
+        if (g.n != partition.size()) {
+            std::cerr << "Graph (n=" << g.n << ") and partition (n=" << partition.size() << ") do not have same number of vertices!" << std::endl;
+            return false;
+        }
+        if (hierarchy.empty()) {
+            std::cerr << "Entered hierarchy ('" << hierarchy_str << "') is not a valid hierarchy!" << std::endl;
+            return false;
+        }
+        if (hierarchy.size() != distance.size()) {
+            std::cerr << "Hierarchy size (" << hierarchy.size() << ") is not equal to Distance size (" << distance.size() << ")!" << std::endl;
+            return false;
+        }
+        if (max(partition) >= k) {
+            std::cerr << "Partition contains id " << max(partition) << " which is greater than k=" << k << std::endl;
+            return false;
+        }
 
-    omp_set_num_threads(threads);
-
-    Graph g(graph_path);
-    std::vector<u64> partition = read_partition(partition_path, g.n);
-    std::vector<u64> hierarchy = convert<u64>(split(hierarchy_str, ':'));
-    std::vector<u64> distance = convert<u64>(split(distance_str, ':'));
-    u64 k = prod<u64>(hierarchy);
-
-    auto ep_io = std::chrono::system_clock::now();
-
-    if (g.n != partition.size()) {
-        std::cout << "Graph (n=" << g.n << ") and partition (n=" << partition.size() << ") do not have same number of vertices!" << std::endl;
-        exit(EXIT_FAILURE);
-    }
-
-    if (hierarchy.empty()) {
-        std::cout << "Entered hierarchy ('" << hierarchy_str << "') is not a valid hierarchy!" << std::endl;
-        exit(EXIT_FAILURE);
-    }
-
-    if (hierarchy.size() != distance.size()) {
-        std::cout << "Hierarchy size (" << hierarchy.size() << ") is not equal to Distance size (" << distance.size() << ")!" << std::endl;
-        exit(EXIT_FAILURE);
-    }
-
-    if (max(partition) >= k) {
-        std::cout << "Partition contains id " << max(partition) << " which is greater than k=" << k << std::endl;
-        exit(EXIT_FAILURE);
-    }
-
-    auto sp_process = std::chrono::system_clock::now();
-
+        auto sp_process = std::chrono::system_clock::now();
     std::vector<f64> partition_balance = determine_partition_balance(g, partition, k);
     std::vector<u64> partition_weights = determine_partition_weights(g, partition, k);
 
@@ -121,7 +84,7 @@ int main(int argc, char *argv[]) {
     determine_link_stats(g, partition, hierarchy, link_layer, link_all);
 
     auto ep_process = std::chrono::system_clock::now();
-    f64 duration_io = (f64) std::chrono::duration_cast<std::chrono::nanoseconds>(ep_io - sp_io).count() / 1e9;
+    f64 duration_io = io_base_seconds + (f64) std::chrono::duration_cast<std::chrono::nanoseconds>(ep_io - sp_io).count() / 1e9;
     f64 duration_process = (f64) std::chrono::duration_cast<std::chrono::nanoseconds>(ep_process - sp_process).count() / 1e9;
 
     std::stringstream ss;
@@ -179,6 +142,9 @@ int main(int argc, char *argv[]) {
     ss << "\t\"is_balanced_on_epsilon\": " << (max(partition_balance) <= 1 + epsilon) << ", \n";
     ss << "\t\"is_balanced_on_L_max\": " << (static_cast<double>(max(partition_weights)) <= ceil((1 + epsilon) * (static_cast<double>(g.vertex_weights) / static_cast<double>(k)))) << ", \n";
     ss << "\t\"io_in\": " << duration_io << ", \n";
+    if (graph_io_seconds >= 0.0) {
+        ss << "\t\"graph_io_in\": " << graph_io_seconds << ", \n";
+    }
     ss << "\t\"processed_in\": " << duration_process << "\n";
 
     ss << "}";
@@ -186,6 +152,107 @@ int main(int argc, char *argv[]) {
     std::ofstream out(out_path);
     out << ss.rdbuf();
     out.close();
+    return true;
 
-    return 0;
+    }
+}
+
+int main(int argc, char *argv[]) {
+    std::vector<std::string> args(argv, argv + argc);
+
+    // Batch mode: read the graph once, analyze many partitions.
+    if (argc >= 2 && args[1] == "--batch") {
+        if (argc != 4 && argc != 5) {
+            std::cerr << "Usage:\n  " << args[0] << " --batch <graph> <manifest> [threads]\n\n"
+                      << "  <manifest> text file, one analysis per line:\n"
+                      << "             <partition> <hierarchy> <distances> <epsilon> <output>\n"
+                      << "  Entries with invalid input are skipped (no output file, message on stderr);\n"
+                      << "  the exit code is 1 if any entry failed.\n";
+            return EXIT_FAILURE;
+        }
+        const std::string graph_path = args[2];
+        const std::string manifest_path = args[3];
+        omp_set_num_threads(argc == 5 ? std::stoi(args[4]) : 1);
+
+        std::ifstream manifest(manifest_path);
+        if (!manifest.is_open()) {
+            std::cerr << "Could not open manifest " << manifest_path << std::endl;
+            return EXIT_FAILURE;
+        }
+        struct Entry { std::string part, hier, dist, out; f64 eps; };
+        std::vector<Entry> entries;
+        std::string line;
+        while (std::getline(manifest, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream is(line);
+            Entry e;
+            if (!(is >> e.part >> e.hier >> e.dist >> e.eps >> e.out)) {
+                std::cerr << "Malformed manifest line: " << line << std::endl;
+                return EXIT_FAILURE;
+            }
+            entries.push_back(e);
+        }
+
+        auto sp_graph = std::chrono::system_clock::now();
+        Graph g(graph_path);
+        const f64 graph_io = (f64) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now() - sp_graph).count() / 1e9;
+
+        int n_failed = 0;
+        for (const Entry &e: entries) {
+            if (!analyze_partition(g, e.part, e.hier, e.dist, e.eps, e.out, 0.0, graph_io)) {
+                ++n_failed;
+            }
+        }
+        return n_failed == 0 ? 0 : 1;
+    }
+
+    // std::string graph_path     = "../data/graphs/eur.graph";
+    // std::string partition_path = "../data/partitions/eur.txt";
+    // std::string graph_path     = "../data/graphs/cop20k_A.mtx.graph";
+    // std::string partition_path = "../data/partitions/a.txt";
+    std::string graph_path = "../build/del24.graph";
+    std::string partition_path = "../build/SharedMap_10_del24.txt";
+    std::string hierarchy_str = "4:8:6";
+    std::string distance_str = "1:10:100";
+    f64 epsilon = 0.03;
+    std::string out_path = "out.JSON";
+    int threads = 1;
+
+    if (argc == 7 || argc == 8) {
+        graph_path = args[1];
+        partition_path = args[2];
+        hierarchy_str = args[3];
+        distance_str = args[4];
+        epsilon = std::stod(args[5]);
+        out_path = args[6];
+        if (argc == 8) {
+            threads = std::stoi(args[7]);
+        }
+    } else {
+        std::cerr
+                << "Error: invalid number of arguments (" << argc - 1 << " given).\n\n"
+                << "Usage:\n"
+                << "  " << args[0]
+                << " <graph> <partition> <hierarchy> <distances> <epsilon> <output> [threads]\n\n"
+                << "Arguments:\n"
+                << "  <graph>       Path to input graph file (METIS format)\n"
+                << "  <partition>   Path to partition file\n"
+                << "  <hierarchy>   Colon-separated hierarchy levels (e.g. 4:8:6)\n"
+                << "  <distances>   Colon-separated distance thresholds (e.g. 1:10:100)\n"
+                << "  <epsilon>     Approximation parameter (e.g. 0.03)\n"
+                << "  <output>      Output JSON file\n"
+                << "  [threads]     Number of threads (default: 1)\n\n"
+                << "Example:\n"
+                << "  " << args[0]
+                << " graph.graph part.txt 4:8:6 1:10:100 0.03 out.json 4\n";
+
+        std::exit(EXIT_FAILURE);
+    }
+
+    omp_set_num_threads(threads);
+
+    auto sp_io = std::chrono::system_clock::now();
+    Graph g(graph_path);
+    const f64 graph_io = (f64) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now() - sp_io).count() / 1e9;
+    return analyze_partition(g, partition_path, hierarchy_str, distance_str, epsilon, out_path, graph_io, -1.0) ? 0 : EXIT_FAILURE;
 }
